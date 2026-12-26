@@ -8,10 +8,12 @@
 #include "include/core/SkBitmap.h"
 #include "include/core/SkCanvas.h"
 #include "include/core/SkColor.h"
+#include "include/core/SkData.h"
 #include "include/core/SkFont.h"
 #include "include/core/SkFontMetrics.h"
 #include "include/core/SkFontTypes.h"
 #include "include/core/SkPaint.h"
+#include "include/core/SkRect.h"
 #include "include/core/SkStream.h"
 #include "include/core/SkTypeface.h"
 #include "include/ports/SkTypeface_fontations.h"
@@ -19,7 +21,14 @@
 #include "tests/Test.h"
 #include "tools/Resources.h"
 
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <cstring>
 #include <memory>
+#include <optional>
+#include <type_traits>
+#include <vector>
 
 namespace {
 const char kFontResource[] = "fonts/ahem.ttf";
@@ -424,4 +433,231 @@ DEF_TEST(Fontations_ColrRadialZeroRadiusAtLastStop, reporter) {
                             SkColorGetG(center) < 60,
                     "Expected the last stop color (blue) at the center, got 0x%08x",
                     center);
+}
+
+DEF_TEST(Fontations_ComputeBounds, reporter) {
+    static_assert(sizeof(SkRect) == 4 * sizeof(SkScalar) && std::is_trivially_copyable_v<SkRect>);
+    auto assertRectBitEqual = [&](const char* label, const SkRect& actual, const SkRect& expected) {
+        REPORTER_ASSERT(reporter,
+                        std::memcmp(&actual, &expected, sizeof(SkRect)) == 0,
+                        "%s: bounds mismatch actual=(%g,%g,%g,%g) expected=(%g,%g,%g,%g)",
+                        label,
+                        actual.fLeft,
+                        actual.fTop,
+                        actual.fRight,
+                        actual.fBottom,
+                        expected.fLeft,
+                        expected.fTop,
+                        expected.fRight,
+                        expected.fBottom);
+    };
+
+    auto checkParity = [&](const char* label,
+                           const sk_sp<SkTypeface>& typeface,
+                           bool expectValidBounds) {
+        REPORTER_ASSERT(reporter, typeface != nullptr, "%s: failed to create typeface", label);
+        if (!typeface) {
+            return;
+        }
+        const SkRect actual = typeface->getBounds();
+
+        SkFont font(typeface, 2048.f);
+        font.setLinearMetrics(true);
+        SkFontMetrics fm;
+        font.getMetrics(&fm);
+
+        REPORTER_ASSERT(reporter,
+                        fm.hasBounds() == expectValidBounds,
+                        "%s: unexpected hasBounds()=%d",
+                        label,
+                        fm.hasBounds());
+
+        constexpr SkScalar kInvTextSize = 1.f / 2048.f;
+        SkRect expected = SkRect::MakeEmpty();
+        if (fm.hasBounds()) {
+            expected.setLTRB(fm.fXMin * kInvTextSize,
+                             fm.fTop * kInvTextSize,
+                             fm.fXMax * kInvTextSize,
+                             fm.fBottom * kInvTextSize);
+        }
+        assertRectBitEqual(label, actual, expected);
+    };
+
+    const struct {
+        const char* resource;
+        int collectionIndex;
+        bool expectValidBounds;
+    } kCases[] = {
+            {kFontResource, 0, true},
+            {kNoCapHeightResource, 0, true},
+            {kNoCapHeightNoHxResource, 0, true},
+            {"fonts/hintgasp.ttf", 0, true},
+            {"fonts/Roboto-Regular.ttf", 0, true},
+            {"fonts/7630.otf", 0, true},
+            {"fonts/colr.ttf", 0, true},
+            {"fonts/cbdt.ttf", 0, true},
+            {"fonts/sbix.ttf", 0, true},
+            {"fonts/ebdt_glyf.ttf", 0, true},
+            {"fonts/SampleSVG.ttf", 0, true},
+            {kTtcResource, 0, true},
+            {kTtcResource, 1, true},
+            {"fonts/Variable.ttf", 0, false},
+            {"fonts/Distortable.ttf", 0, false},
+            {kVariableResource, 0, false},
+            {kVariableCollectionResource, 1, false},
+    };
+
+    for (const auto& c : kCases) {
+        SkFontArguments args;
+        args.setCollectionIndex(c.collectionIndex);
+        sk_sp<SkTypeface> tf = SkTypeface_Make_Fontations(GetResourceAsStream(c.resource), args);
+        checkParity(c.resource, tf, c.expectValidBounds);
+        if (tf && c.expectValidBounds) {
+            REPORTER_ASSERT(reporter, !tf->getBounds().isEmpty(), "%s: empty bounds", c.resource);
+        }
+    }
+
+    // Cloned variable font at a non-default axis coordinate must also report invalid/empty bounds.
+    {
+        SkFontArguments args;
+        args.setCollectionIndex(1);
+        sk_sp<SkTypeface> tf =
+                SkTypeface_Make_Fontations(GetResourceAsStream(kVariableCollectionResource), args);
+        REPORTER_ASSERT(reporter, tf != nullptr);
+        if (tf) {
+            SkFontArguments::VariationPosition::Coordinate wght = {
+                    SkSetFourByteTag('w', 'g', 'h', 't'), 700.0f};
+            SkFontArguments cloneArgs;
+            cloneArgs.setCollectionIndex(1);
+            cloneArgs.setVariationDesignPosition({&wght, 1});
+            checkParity("NotoSansCJK-VF-clone", tf->makeClone(cloneArgs), false);
+        }
+    }
+
+    // Mutated SFNT edge cases: unitsPerEm == 0, missing 'head', 0-byte 'fvar', non-empty 'fvar'.
+    sk_sp<SkData> baseData = GetResourceAsData(kFontResource);
+    REPORTER_ASSERT(reporter, baseData != nullptr && baseData->size() > 12);
+    if (!baseData || baseData->size() <= 12) {
+        return;
+    }
+
+    auto readBE16 = [](const std::vector<uint8_t>& buf, size_t off) -> uint16_t {
+        return (static_cast<uint16_t>(buf[off]) << 8) | buf[off + 1];
+    };
+    auto readBE32 = [](const std::vector<uint8_t>& buf, size_t off) -> uint32_t {
+        return (static_cast<uint32_t>(buf[off]) << 24) |
+               (static_cast<uint32_t>(buf[off + 1]) << 16) |
+               (static_cast<uint32_t>(buf[off + 2]) << 8) | buf[off + 3];
+    };
+    auto findTableRecord = [&](const std::vector<uint8_t>& buf,
+                               const char tag[4]) -> std::optional<size_t> {
+        if (buf.size() < 12) {
+            return std::nullopt;
+        }
+        const size_t numTables = readBE16(buf, 4);
+        if (buf.size() < 12 + numTables * 16) {
+            return std::nullopt;
+        }
+        for (size_t i = 0; i < numTables; ++i) {
+            const size_t recOff = 12 + i * 16;
+            if (buf[recOff] == static_cast<uint8_t>(tag[0]) &&
+                buf[recOff + 1] == static_cast<uint8_t>(tag[1]) &&
+                buf[recOff + 2] == static_cast<uint8_t>(tag[2]) &&
+                buf[recOff + 3] == static_cast<uint8_t>(tag[3])) {
+                return recOff;
+            }
+        }
+        return std::nullopt;
+    };
+    auto sortSfntRecords = [&](std::vector<uint8_t>& buf) {
+        const size_t numTables = readBE16(buf, 4);
+        if (buf.size() < 12 + numTables * 16) {
+            return;
+        }
+        std::vector<std::array<uint8_t, 16>> recs(numTables);
+        for (size_t i = 0; i < numTables; ++i) {
+            std::copy_n(buf.begin() + 12 + i * 16, 16, recs[i].begin());
+        }
+        std::sort(recs.begin(), recs.end(), [](const auto& a, const auto& b) {
+            return std::lexicographical_compare(a.begin(), a.begin() + 4, b.begin(), b.begin() + 4);
+        });
+        for (size_t i = 0; i < numTables; ++i) {
+            std::copy_n(recs[i].begin(), 16, buf.begin() + 12 + i * 16);
+        }
+    };
+
+    // 1. unitsPerEm == 0 in 'head': Size::linear_scale(0) returns 1.0, so 2048.f * (1/2048.f)
+    // must divide raw font-unit bounds by 2048 rather than returning unscaled values. Bypass
+    // checkParity because SkFont::getMetrics canonicalizes 2048 pt to 64 pt and rescales by 32x,
+    // which diverges when unitsPerEm == 0.
+    {
+        std::vector<uint8_t> buf(baseData->bytes(), baseData->bytes() + baseData->size());
+        std::optional<size_t> recOff = findTableRecord(buf, "head");
+        REPORTER_ASSERT(reporter, recOff.has_value());
+        if (recOff.has_value()) {
+            const size_t offset = readBE32(buf, *recOff + 8);
+            REPORTER_ASSERT(reporter, offset + 44 <= buf.size());
+            if (offset + 44 <= buf.size()) {
+                buf[offset + 18] = 0;
+                buf[offset + 19] = 0;
+                const int16_t headXMin = static_cast<int16_t>(readBE16(buf, offset + 36));
+                const int16_t headYMin = static_cast<int16_t>(readBE16(buf, offset + 38));
+                const int16_t headXMax = static_cast<int16_t>(readBE16(buf, offset + 40));
+                const int16_t headYMax = static_cast<int16_t>(readBE16(buf, offset + 42));
+                sk_sp<SkTypeface> tf = SkTypeface_Make_Fontations(
+                        SkData::MakeWithCopy(buf.data(), buf.size()), SkFontArguments());
+                REPORTER_ASSERT(reporter, tf && tf->getUnitsPerEm() == 0);
+                if (tf) {
+                    constexpr SkScalar kInvTextSize = 1.f / 2048.f;
+                    const SkRect expected = SkRect::MakeLTRB(headXMin * kInvTextSize,
+                                                             -headYMax * kInvTextSize,
+                                                             headXMax * kInvTextSize,
+                                                             -headYMin * kInvTextSize);
+                    assertRectBitEqual("synthetic_upem_zero", tf->getBounds(), expected);
+                }
+            }
+        }
+    }
+
+    // 2. Missing 'head' table: bounds are {0, -0, 0, -0} with exact sign bits.
+    {
+        std::vector<uint8_t> buf(baseData->bytes(), baseData->bytes() + baseData->size());
+        std::optional<size_t> recOff = findTableRecord(buf, "head");
+        REPORTER_ASSERT(reporter, recOff.has_value());
+        if (recOff.has_value()) {
+            buf[*recOff] = 'x';
+            buf[*recOff + 1] = 'x';
+            buf[*recOff + 2] = 'x';
+            buf[*recOff + 3] = 'x';
+            sortSfntRecords(buf);
+        }
+        sk_sp<SkTypeface> tf = SkTypeface_Make_Fontations(
+                SkData::MakeWithCopy(buf.data(), buf.size()), SkFontArguments());
+        checkParity("synthetic_missing_head", tf, true);
+        if (tf) {
+            assertRectBitEqual("synthetic_missing_head_zeros",
+                               tf->getBounds(),
+                               SkRect::MakeLTRB(0.f, -0.f, 0.f, -0.f));
+        }
+    }
+
+    // 3. 0-byte 'fvar' table (bounds remain valid) vs non-empty 'fvar' table (bounds invalid).
+    for (bool zeroLen : {true, false}) {
+        std::vector<uint8_t> buf(baseData->bytes(), baseData->bytes() + baseData->size());
+        std::optional<size_t> recOff = findTableRecord(buf, "name");
+        REPORTER_ASSERT(reporter, recOff.has_value());
+        if (recOff.has_value()) {
+            buf[*recOff] = 'f';
+            buf[*recOff + 1] = 'v';
+            buf[*recOff + 2] = 'a';
+            buf[*recOff + 3] = 'r';
+            if (zeroLen) {
+                buf[*recOff + 12] = buf[*recOff + 13] = buf[*recOff + 14] = buf[*recOff + 15] = 0;
+            }
+            sortSfntRecords(buf);
+        }
+        sk_sp<SkTypeface> tf = SkTypeface_Make_Fontations(
+                SkData::MakeWithCopy(buf.data(), buf.size()), SkFontArguments());
+        checkParity(zeroLen ? "synthetic_fvar_zero_len" : "synthetic_fvar_nonempty", tf, zeroLen);
+    }
 }

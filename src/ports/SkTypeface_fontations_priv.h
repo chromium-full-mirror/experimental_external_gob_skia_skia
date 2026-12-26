@@ -247,6 +247,7 @@ protected:
     int onGetVariationDesignParameters(SkSpan<SkFontParameters::Variation::Axis>) const override;
     int onGetTableTags(SkSpan<SkFontTableTag>) const override;
     size_t onGetTableData(SkFontTableTag, size_t, size_t, void*) const override;
+    bool onComputeBounds(SkRect*) const override;
 
 private:
     sk_sp<const SkData> fFontData;

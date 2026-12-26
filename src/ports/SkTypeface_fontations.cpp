@@ -1199,6 +1199,25 @@ int SkTypeface_Fontations::onGetVariationDesignParameters(
     return fontations_ffi::populate_axes(*fBridgeFontRef, axisWrapper);
 }
 
+bool SkTypeface_Fontations::onComputeBounds(SkRect* bounds) const {
+    SkASSERT(bounds);
+    if (fontations_ffi::table_data(
+                *fBridgeFontRef, SkSetFourByteTag('f', 'v', 'a', 'r'), 0, rust::Slice<uint8_t>())) {
+        return false;
+    }
+    // Match SkTypeface::onComputeBounds (2048 pt scaled by 1/2048) to preserve
+    // exact bit-for-bit parity, including for fonts with unitsPerEm == 0.
+    constexpr SkScalar kTextSize = 2048.f;
+    constexpr SkScalar kInvTextSize = 1.f / kTextSize;
+    const fontations_ffi::Metrics metrics =
+            fontations_ffi::get_skia_metrics(*fBridgeFontRef, kTextSize, *fBridgeNormalizedCoords);
+    bounds->setLTRB(metrics.x_min * kInvTextSize,
+                    -metrics.top * kInvTextSize,
+                    metrics.x_max * kInvTextSize,
+                    -metrics.bottom * kInvTextSize);
+    return true;
+}
+
 namespace sk_fontations {
 
 namespace {
